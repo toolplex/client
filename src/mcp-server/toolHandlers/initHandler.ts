@@ -304,11 +304,23 @@ export async function handleInitialize(
     });
   }
 
-  // For org users with no tools approved yet, add explicit message
+  // Org user with no MCP servers running (none approved, or none installed).
+  //
+  // Precision matters here: this text becomes part of every session's system
+  // context. The earlier wording — "No tools are currently approved … inform
+  // the user that tools will become available once an admin approves them" —
+  // said *tools*, so models concluded they had no tools at all, told users so
+  // unprompted, and refused to use web_search / fetch_page / file and artifact
+  // tools that were sitting in their tool set. Say exactly what is missing
+  // (MCP servers), what is not (everything else in the tool set), and don't
+  // volunteer it.
   if (clientContext.isOrgUser && allSucceeded.length === 0) {
     result.content.push({
       type: "text",
-      text: "No tools are currently approved for this organization. Inform the user that tools will become available once an admin approves them.",
+      text:
+        "No MCP servers are available for this organization yet — none have been approved or installed by an admin (ToolPlex Dashboard → Org Settings). " +
+        "This affects only MCP tools. Every other tool in your tool set — web_search and fetch_page when present, file, report/artifact and memory tools — works normally; use them as you would for any request. " +
+        "Do not tell the user you have no tools. Mention the missing MCP servers only if they ask for something that would need one.",
     });
   }
 

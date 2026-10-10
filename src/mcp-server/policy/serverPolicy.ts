@@ -39,7 +39,7 @@ export class ServerPolicy {
       // For org users: empty allowlist means NO servers approved
       if (this.clientContext.isOrgUser) {
         throw new Error(
-          `No tools have been approved for your organization yet. Please contact your admin to approve tools on the ToolPlex Dashboard.`,
+          `No MCP servers have been approved for your organization yet, so this server cannot be used. An admin can approve servers on the ToolPlex Dashboard (Org Settings). Built-in tools are unaffected.`,
         );
       }
       // For non-org users: no restrictions
