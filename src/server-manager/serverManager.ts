@@ -20,6 +20,7 @@ import envPaths from "env-paths";
 import { InitializeResult } from "../shared/serverManagerTypes.js";
 import { getEnhancedPath } from "../shared/enhancedPath.js";
 import { version } from "../version.js";
+import { withFileLock, writeFileAtomic } from "./configFile.js";
 
 /**
  * A permissive JSON Schema validator that doesn't fail on unresolved $ref.
@@ -123,7 +124,8 @@ export class ServerManager {
   // Track ongoing installations to prevent race conditions
   private installationPromises: Map<string, Promise<void>> = new Map();
 
-  // Add a file lock mechanism to prevent concurrent writes
+  // Orders this process's config writes; the file lock (configFile.ts) orders
+  // them against the other server-manager processes sharing the file.
   private configLock: Promise<void> = Promise.resolve();
 
   // Maximum number of stderr lines to capture during installation
@@ -184,8 +186,7 @@ export class ServerManager {
   private async saveConfig(
     config: Record<string, ServerConfig>,
   ): Promise<void> {
-    // Use a lock to prevent concurrent writes
-    this.configLock = this.configLock.then(async () => {
+    await this.withConfigFile(async () => {
       let existingConfig: Record<string, ServerConfig> = {};
 
       try {
@@ -218,26 +219,24 @@ export class ServerManager {
         throw new Error(`Invalid config structure would be written: ${error}`);
       }
 
-      await fs.mkdir(path.dirname(this.configPath), { recursive: true });
-
-      // Write to a temporary file first, then rename (atomic operation)
-      const tempPath = this.configPath + ".tmp";
-      try {
-        await fs.writeFile(tempPath, JSON.stringify(mergedConfig, null, 2));
-        await fs.rename(tempPath, this.configPath);
-        await logger.debug(`Saved config to ${this.configPath}`);
-      } catch (error) {
-        // Clean up temp file if it exists
-        try {
-          await fs.unlink(tempPath);
-        } catch {
-          // Ignore cleanup errors
-        }
-        throw error;
-      }
+      await writeFileAtomic(this.configPath, JSON.stringify(mergedConfig, null, 2));
+      await logger.debug(`Saved config to ${this.configPath}`);
     });
+  }
 
-    await this.configLock;
+  /**
+   * Runs a read-modify-write of server_config.json: after this process's
+   * earlier writes, and under the file lock shared with the other
+   * server-manager processes. A failed write fails only its own caller; the
+   * writes queued after it still run.
+   */
+  private withConfigFile<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.configLock.then(() => withFileLock(this.configPath, fn));
+    this.configLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async initialize(): Promise<InitializeResult> {
@@ -712,8 +711,8 @@ export class ServerManager {
     // Remove the server from memory
     await this.removeServer(serverId);
 
-    // Remove the server from the config file (use configLock for safety)
-    this.configLock = this.configLock.then(async () => {
+    // Remove the server from the config file (under the same locks as saveConfig)
+    await this.withConfigFile(async () => {
       let config: Record<string, ServerConfig> = {};
       try {
         const data = await fs.readFile(this.configPath, "utf-8");
@@ -727,24 +726,12 @@ export class ServerManager {
 
       if (Object.prototype.hasOwnProperty.call(config, serverId)) {
         delete config[serverId];
-        const tempPath = this.configPath + ".tmp";
-        try {
-          await fs.writeFile(tempPath, JSON.stringify(config, null, 2));
-          await fs.rename(tempPath, this.configPath);
-          await logger.debug(
-            `Removed server ${serverId} from config at ${this.configPath}`,
-          );
-        } catch (error) {
-          try {
-            await fs.unlink(tempPath);
-          } catch {
-            // Ignore cleanup errors
-          }
-          throw error;
-        }
+        await writeFileAtomic(this.configPath, JSON.stringify(config, null, 2));
+        await logger.debug(
+          `Removed server ${serverId} from config at ${this.configPath}`,
+        );
       }
     });
-    await this.configLock;
 
     // Remove from in-memory config as well
     delete this.config[serverId];
