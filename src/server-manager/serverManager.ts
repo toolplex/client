@@ -219,7 +219,10 @@ export class ServerManager {
         throw new Error(`Invalid config structure would be written: ${error}`);
       }
 
-      await writeFileAtomic(this.configPath, JSON.stringify(mergedConfig, null, 2));
+      await writeFileAtomic(
+        this.configPath,
+        JSON.stringify(mergedConfig, null, 2),
+      );
       await logger.debug(`Saved config to ${this.configPath}`);
     });
   }

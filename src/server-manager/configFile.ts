@@ -22,7 +22,8 @@ export const LOCK_STALE_MS = 15_000;
 /** How long to wait for the lock before giving up with an error. */
 export const LOCK_WAIT_MS = 30_000;
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function isAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -35,46 +36,102 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/**
- * The owner token of the lock at `lockPath` when it was left by a holder that
- * is gone (its process no longer runs) or has held it far longer than any
- * write takes; null when it is live (or already released).
- */
-async function staleOwner(lockPath: string, staleMs: number): Promise<string | null> {
+/** A takeover guard older than this was left by a process that died taking over. */
+const GUARD_STALE_MS = 5_000;
+
+interface LockState {
+  ino: number;
+  mtimeMs: number;
+  owner: string;
+}
+
+/** The lock as one open file shows it (its identity, age and owner from the same file), or null. */
+async function readLock(lockPath: string): Promise<LockState | null> {
+  let handle: fs.FileHandle;
   try {
-    const [stat, owner] = await Promise.all([fs.stat(lockPath), fs.readFile(lockPath, "utf-8")]);
-    if (Date.now() - stat.mtimeMs > staleMs) return owner;
-    // An empty file is a holder between creating and writing it: not stale on that alone.
-    if (owner.length === 0) return null;
-    return isAlive(Number(owner.split(":")[0])) ? null : owner;
+    handle = await fs.open(lockPath, "r");
   } catch {
-    // Gone already (released): try again at once.
+    return null; // released
+  }
+  try {
+    const stat = await handle.stat();
+    const owner = await handle.readFile("utf-8");
+    return { ino: stat.ino, mtimeMs: stat.mtimeMs, owner };
+  } catch {
     return null;
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
 
 /**
- * Removes a stale lock without ever removing a live one: it is moved aside
- * under a name of our own and deleted only if what was moved is the stale lock
- * we judged; if another process had meanwhile replaced it with a fresh lock,
- * that one goes back (a hard link, which never overwrites a newer lock).
+ * Whether a lock was left by a holder that is gone (its process no longer
+ * runs) or has held it far longer than any write takes. An empty file is a
+ * holder between creating and writing it: stale only by age.
  */
-async function removeStale(lockPath: string, owner: string): Promise<void> {
-  const aside = `${lockPath}.stale.${randomUUID()}`;
+function isStale(lock: LockState, staleMs: number): boolean {
+  if (Date.now() - lock.mtimeMs > staleMs) return true;
+  if (lock.owner.length === 0) return false;
+  return !isAlive(Number(lock.owner.split(":")[0]));
+}
+
+const sameLock = (a: LockState | null, b: LockState): boolean =>
+  a !== null &&
+  a.ino === b.ino &&
+  a.mtimeMs === b.mtimeMs &&
+  a.owner === b.owner;
+
+/**
+ * Removes the stale lock `judged`, and never a live one. Takeovers happen one
+ * at a time (under `<lock>.takeover`, created exclusively), and the lock is
+ * judged again under that guard: if another process has already taken over
+ * and a fresh lock stands in its place, it is left alone. True only when the
+ * stale lock was actually removed.
+ */
+async function removeStale(
+  lockPath: string,
+  judged: LockState,
+  staleMs: number,
+): Promise<boolean> {
+  const guard = `${lockPath}.takeover`;
   try {
-    await fs.rename(lockPath, aside);
-  } catch {
-    return; // someone else moved or released it first
+    await (await fs.open(guard, "wx")).close();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      const stat = await fs.stat(guard).catch(() => null);
+      if (stat && Date.now() - stat.mtimeMs > GUARD_STALE_MS)
+        await fs.unlink(guard).catch(() => undefined);
+    }
+    return false;
   }
-  const moved = await fs.readFile(aside, "utf-8").catch(() => null);
-  if (moved !== owner) await fs.link(aside, lockPath).catch(() => undefined);
-  await fs.unlink(aside).catch(() => undefined);
+  try {
+    const again = await readLock(lockPath);
+    if (!sameLock(again, judged) || !isStale(again!, staleMs)) return false;
+    await fs.unlink(lockPath);
+    return true;
+  } catch {
+    return false; // could not be removed (e.g. in use on Windows): wait and try again
+  } finally {
+    await fs.unlink(guard).catch(() => undefined);
+  }
+}
+
+/** Errors from creating the lock that mean "someone else has it", not a real failure. */
+function isBusy(err: NodeJS.ErrnoException): boolean {
+  if (err.code === "EEXIST") return true;
+  // Windows: a lock being deleted while another process reads it is "delete pending" for a moment.
+  return (
+    process.platform === "win32" &&
+    ["EPERM", "EACCES", "EBUSY"].includes(err.code ?? "")
+  );
 }
 
 /**
  * Runs `fn` while holding `<target>.lock`, created exclusively so that only
  * one process at a time holds it. Waits (with jitter) while another holds it,
  * takes over a stale lock, and gives up after `waitMs`.
+ *
+ * Not re-entrant: `fn` must not take the same lock again.
  */
 export async function withFileLock<T>(
   target: string,
@@ -89,37 +146,44 @@ export async function withFileLock<T>(
   await fs.mkdir(path.dirname(target), { recursive: true });
 
   for (;;) {
+    let handle: fs.FileHandle;
     try {
-      const handle = await fs.open(lockPath, "wx");
-      try {
-        await handle.writeFile(token);
-      } finally {
-        await handle.close();
-      }
-      break;
+      handle = await fs.open(lockPath, "wx");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const stale = await staleOwner(lockPath, staleMs);
-      if (stale !== null) {
-        await removeStale(lockPath, stale);
-        continue;
+      if (!isBusy(err as NodeJS.ErrnoException)) throw err;
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        const lock = await readLock(lockPath);
+        if (
+          lock &&
+          isStale(lock, staleMs) &&
+          (await removeStale(lockPath, lock, staleMs))
+        )
+          continue;
       }
       if (Date.now() > deadline) {
         throw new Error(`Timed out after ${waitMs} ms waiting for ${lockPath}`);
       }
       await sleep(15 + Math.random() * 45);
+      continue;
     }
+    try {
+      await handle.writeFile(token);
+      await handle.close();
+    } catch (err) {
+      // Never leave an ownerless lock behind for others to wait out.
+      await handle.close().catch(() => undefined);
+      await fs.unlink(lockPath).catch(() => undefined);
+      throw err;
+    }
+    break;
   }
 
   try {
     return await fn();
   } finally {
     // Release only our own lock (a holder that took far too long may have had it taken over).
-    try {
-      if ((await fs.readFile(lockPath, "utf-8")) === token) await fs.unlink(lockPath);
-    } catch {
-      // Already gone.
-    }
+    const lock = await readLock(lockPath);
+    if (lock?.owner === token) await fs.unlink(lockPath).catch(() => undefined);
   }
 }
 
@@ -127,7 +191,10 @@ export async function withFileLock<T>(
  * Writes `contents` to `target` through a temporary file of this write's own,
  * then renames it into place, so readers only ever see a whole file.
  */
-export async function writeFileAtomic(target: string, contents: string): Promise<void> {
+export async function writeFileAtomic(
+  target: string,
+  contents: string,
+): Promise<void> {
   const tempPath = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(tempPath, contents);
